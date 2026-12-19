@@ -21,10 +21,12 @@ from __future__ import annotations
 
 import argparse
 import ctypes
+import hashlib
 import json
 import os
 import re
 import secrets
+import shlex
 import shutil
 import stat
 import subprocess
@@ -132,16 +134,22 @@ DEFAULT_PARTNERS = {
     },
 }
 
-TOOLS_MD = """## Tools you have
-You are a partner in a fleet room.
+def default_tools_md() -> str:
+    py = sys.executable or "python"
+    script = str(Path(__file__).resolve())
+    cmd = f'"{py}" "{script}"' if IS_WINDOWS else f"{shlex.quote(py)} {shlex.quote(script)}"
+    return (
+        "## Tools you have\n"
+        "You are a partner in a fleet room.\n\n"
+        "- Fleet room (coordinate with the session and other partners):\n"
+        f'    {cmd} say <room|all> "<text>" --from <you>\n'
+        f"    {cmd} inbox --room <room> --as <you>\n"
+        f"    {cmd} status <room>\n\n"
+        "Write your final answer to the Result file named in the brief.\n"
+    )
 
-- Fleet room (coordinate with the session and other partners):
-    python fleet_room.py say <room|all> "<text>" --from <you>
-    python fleet_room.py inbox --room <room> --as <you>
-    python fleet_room.py status <room>
 
-Write your final answer to the Result file named in the brief.
-"""
+TOOLS_MD = default_tools_md()
 
 BRIEF_TEMPLATE = """# Brief
 Order: <what to do, in full>
@@ -382,6 +390,15 @@ def process_start_time(pid: int) -> int | None:
             return (ct.dwHighDateTime << 32) | ct.dwLowDateTime
         finally:
             k32.CloseHandle(h)
+    if sys.platform == "darwin":
+        try:
+            res = subprocess.run(["/bin/ps", "-o", "lstart=", "-p", str(pid)], capture_output=True, text=True, timeout=5)
+            txt = (res.stdout or "").strip()
+            if res.returncode != 0 or not txt:
+                return None
+            return int(hashlib.sha256(txt.encode("utf-8")).hexdigest()[:15], 16)
+        except (OSError, subprocess.SubprocessError, ValueError):
+            return None
     try:
         stat_txt = Path(f"/proc/{pid}/stat").read_text(encoding="utf-8")
         rparen = stat_txt.rfind(")")
@@ -399,7 +416,7 @@ def pid_matches(pid: int, expected_start_time: int | None = None) -> bool:
         return False
     if expected_start_time is not None:
         actual = process_start_time(pid)
-        if actual is not None and actual != expected_start_time:
+        if actual is None or actual != expected_start_time:
             return False
     return True
 
@@ -564,7 +581,7 @@ def tools_text() -> str:
     home = ensure_home()
     p = assert_contained(home, home / "tools.md")
     if not p.exists():
-        write_text_private(p, TOOLS_MD)
+        write_text_private(p, default_tools_md())
     else:
         if _is_link_or_reparse(p):
             raise SystemExit(f"fleet-room: refusing symlink/reparse tools.md: {p}")
@@ -573,6 +590,19 @@ def tools_text() -> str:
             if st.st_uid != os.getuid() or (st.st_mode & 0o022):
                 raise SystemExit(f"fleet-room: tools.md must be owner-only and not group/world writable: {p}")
     return p.read_text(encoding="utf-8")
+
+
+def update_meta(jdir: Path, *, preserve_stopped: bool = True, **updates) -> dict:
+    """Locked field-level merge into meta.json so parent/runner/stop never clobber each other."""
+    with Lock(jdir / ".meta.lock"):
+        current = read_json(jdir / "meta.json")
+        if preserve_stopped and current.get("state") == "stopped":
+            updates.pop("state", None)
+            updates.pop("ended", None)
+            updates.pop("exit_code", None)
+        current.update(updates)
+        write_json(jdir / "meta.json", current)
+        return current
 
 
 # ----------------------------------------------------------------------------- inbox
@@ -731,9 +761,7 @@ def refresh_state(jdir: Path, meta: dict) -> dict:
         runner_ok = pid_matches(int(meta.get("runner_pid") or 0), meta.get("runner_start_time"))
         partner_ok = pid_matches(int(meta.get("pid") or 0), meta.get("pid_start_time"))
         if not runner_ok and not partner_ok:
-            meta["state"] = "lost"
-            meta["ended"] = now_iso()
-            write_json(jdir / "meta.json", meta)
+            return update_meta(jdir, state="lost", ended=now_iso())
     return meta
 
 
@@ -821,10 +849,13 @@ def start_job(room: str, partner: str, brief_file: Path, *, cwd: Path | None, st
                 proc = subprocess.Popen(runner, creationflags=base, **kwargs)
         else:
             proc = subprocess.Popen(runner, start_new_session=True, **kwargs)
-        meta["runner_pid"] = proc.pid
-        meta["runner_start_time"] = process_start_time(proc.pid)
-        meta["state"] = "running"
-        write_json(jdir / "meta.json", meta)
+        runner_start = process_start_time(proc.pid)
+        meta = update_meta(
+            jdir,
+            runner_pid=proc.pid,
+            runner_start_time=runner_start,
+            **({"state": "running"} if read_json(jdir / "meta.json").get("state") == "queued" else {}),
+        )
     post("job.started", room, f"{partner} started on {Path(brief_file).name} (stop in {stop_minutes} min)",
          sender=sender, room=room, job=job, partner=partner)
     return job
@@ -875,8 +906,7 @@ def run_job(raw_jdir: Path) -> int:
             resolve_bin=True,
         )
     except OSError as e:
-        meta.update(state="failed", ended=now_iso(), exit_code=None, error=f"could not launch: {e}")
-        write_json(jdir / "meta.json", meta)
+        update_meta(jdir, state="failed", ended=now_iso(), exit_code=None, error=f"could not launch: {e}")
         append_line(log, f"FAILED {now_iso()} {e}")
         post("job.failed", meta["room"], f"{meta['partner']} could not launch: {e}", sender="fleet-room",
              room=meta["room"], job=meta["job"], partner=meta["partner"])
@@ -902,15 +932,13 @@ def run_job(raw_jdir: Path) -> int:
             try:
                 proc = subprocess.Popen(argv, stdout=out, stderr=err, **popen_kwargs)
             except OSError as e:
-                meta.update(state="failed", ended=now_iso(), exit_code=None, error=f"could not launch: {e}")
-                write_json(jdir / "meta.json", meta)
+                update_meta(jdir, state="failed", ended=now_iso(), exit_code=None, error=f"could not launch: {e}")
                 append_line(log, f"FAILED {now_iso()} {e}")
                 post("job.failed", meta["room"], f"{meta['partner']} could not launch: {e}", sender="fleet-room",
                      room=meta["room"], job=meta["job"], partner=meta["partner"])
                 return 1
             start_tok = process_start_time(proc.pid)
-            meta.update(pid=proc.pid, pid_start_time=start_tok, started=now_iso())
-            write_json(jdir / "meta.json", meta)
+            update_meta(jdir, pid=proc.pid, pid_start_time=start_tok, started=now_iso(), brief_handed=handed)
             append_line(log, f"PID {proc.pid}")
             try:
                 rc = proc.wait(timeout=int(meta["stop_minutes"]) * 60)
@@ -920,10 +948,9 @@ def run_job(raw_jdir: Path) -> int:
                     proc.wait(timeout=30)
                 except subprocess.TimeoutExpired:
                     append_line(log, f"WARN {now_iso()} pid {proc.pid} did not exit after kill")
-                if read_json(jdir / "meta.json").get("state") == "stopped":
+                current = update_meta(jdir, state="timeout", ended=now_iso(), exit_code=None)
+                if current.get("state") == "stopped":
                     return 3
-                meta.update(state="timeout", ended=now_iso(), exit_code=None)
-                write_json(jdir / "meta.json", meta)
                 append_line(log, f"TIMEOUT {now_iso()} killed after {meta['stop_minutes']} min")
                 post("job.timeout", meta["room"], f"{meta['partner']} hit the stop time ({meta['stop_minutes']} min) and was stopped",
                      sender="fleet-room", room=meta["room"], job=meta["job"], partner=meta["partner"])
@@ -931,15 +958,14 @@ def run_job(raw_jdir: Path) -> int:
     finally:
         if stdin_src is not subprocess.DEVNULL:
             stdin_src.close()
-    current = read_json(jdir / "meta.json")
+    state = "done" if rc == 0 else "failed"
+    current = update_meta(jdir, state=state, ended=now_iso(), exit_code=rc)
     if current.get("state") == "stopped":           # someone ran `stop` while we waited
         return 3
-    state = "done" if rc == 0 else "failed"
-    meta.update(state=state, ended=now_iso(), exit_code=rc)
-    write_json(jdir / "meta.json", meta)
     append_line(log, f"DONE {now_iso()} exit={rc}")
     size = (jdir / "stdout.txt").stat().st_size
-    post(f"job.{state}", meta["room"], f"{meta['partner']} finished exit={rc}, {size} bytes of answer (python fleet_room.py read {meta['room']} {meta['job']})",
+    read_cmd = f'"{sys.executable or "python"}" "{Path(__file__).resolve()}"' if IS_WINDOWS else f"{shlex.quote(sys.executable or 'python')} {shlex.quote(str(Path(__file__).resolve()))}"
+    post(f"job.{state}", meta["room"], f"{meta['partner']} finished exit={rc}, {size} bytes of answer ({read_cmd} read {meta['room']} {meta['job']})",
          sender="fleet-room", room=meta["room"], job=meta["job"], partner=meta["partner"])
     return 0 if rc == 0 else 1
 
@@ -950,8 +976,7 @@ def stop_job(room: str, job: str, *, sender: str) -> None:
     if meta["state"] != "running":
         print(f"{job} is {meta['state']}; nothing to stop")
         return
-    meta.update(state="stopped", ended=now_iso())
-    write_json(jdir / "meta.json", meta)
+    meta = update_meta(jdir, preserve_stopped=False, state="stopped", ended=now_iso())
     for pid_key, tok_key in (("pid", "pid_start_time"), ("runner_pid", "runner_start_time")):
         pid = meta.get(pid_key)
         if pid:

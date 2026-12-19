@@ -108,7 +108,9 @@ class FleetRoomTest(unittest.TestCase):
         out = run(["read", room, job], self.env).stdout
         self.assertIn("Row: fleet-room TEST-1", out)             # the brief reached the partner
         self.assertIn("## Tools you have", out)                   # with the tools block
-        self.assertIn("python fleet_room.py say", out)             # runnable commands are named
+        self.assertIn(str(FLEET.resolve()), out)                  # absolute script path prevents cwd hijack
+        self.assertIn("say <room|all>", out)                      # runnable commands are named
+        self.assertNotIn("python fleet_room.py say", out)
         self.assertIn("Result file named in the brief", out)
         meta = self.status(room)[0]
         self.assertEqual(meta["state"], "done")
@@ -181,7 +183,9 @@ class FleetRoomTest(unittest.TestCase):
         a = run(["inbox", "--room", room, "--as", "antigravity-A"], self.env).stdout
         self.assertIn("[job.started]", a)
         self.assertIn("[job.done]", a)
-        self.assertIn(f"python fleet_room.py read {room} {job}", a)
+        self.assertIn(str(FLEET.resolve()), a)
+        self.assertIn(f"read {room} {job}", a)
+        self.assertNotIn(f"python fleet_room.py read {room} {job}", a)
         self.assertIn("[say]", a)
         self.assertIn("codex, read the claude answer first", a)
 
