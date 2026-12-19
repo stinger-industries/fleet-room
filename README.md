@@ -10,10 +10,10 @@ Fleet Room was built to fix that exact problem. Instead of trusting one model's 
 
 ## How It Works
 
-- Runs your own already-installed, signed-in CLIs (`claude`, `codex`, `grok`, `agy`, `gemini`) with a **minimal environment allowlist** so unrelated API keys, cloud credentials, and routing overrides are never passed to partner processes.
-- Defaults to **safe read-only / approval-gated** execution; write access (`--allow-writes`) and bypass-approval flags (`--unsafe-auto-approve` or `FLEET_ROOM_ALLOW_UNSAFE=1`) require explicit opt-in.
-- Supports multiple rooms, parallel fan-out (`spawn`), room-scoped inboxes with per-reader cursors (`say`, `inbox`, `watch`), memory/concurrency guards, and file-based brief handoff (no raw brief text in process arguments).
-- Pure Python standard library only. Works on Windows and Linux.
+- Runs your own already-installed, signed-in CLIs (`claude`, `codex`, `grok`, `agy`, `gemini`) with a **minimal environment allowlist** so unrelated API keys, cloud credentials, and routing overrides are not forwarded to partner processes (OS user-profile directories such as `HOME`, `USERPROFILE`, `APPDATA`, `LOCALAPPDATA`, and XDG paths are still forwarded so those CLIs can read their own saved logins).
+- **Sandboxing honesty:** The `--sandbox` setting (`read-only` / `workspace-write` / `danger-full-access`) is wired into the `codex` CLI command only. `claude`, `grok`, `antigravity`, and `gemini` run with your own CLI settings and permission defaults unless you explicitly pass `--unsafe-auto-approve` (or set `FLEET_ROOM_ALLOW_UNSAFE=1`). Write access (`--allow-writes`) and bypass flags require explicit opt-in.
+- Supports multiple rooms, parallel fan-out (`spawn`), room-scoped inboxes with per-reader cursors (`say`, `inbox`, `watch`), a configurable free-RAM guard (`FLEET_ROOM_MIN_FREE_GB`, default `2` GB; warns and proceeds if memory cannot be read on an unsupported platform), and file-based brief handoff (no raw brief text in process arguments).
+- Pure Python standard library only. Works on Windows, Linux, and macOS.
 
 ## Quick Setup (3 Steps)
 
@@ -34,6 +34,8 @@ Fleet Room was built to fix that exact problem. Instead of trusting one model's 
    python fleet_room.py wait <room-id>
    python fleet_room.py read <room-id> <job-id>
    ```
+   By default, briefs must include `Order:`, `Owner quote:`, `Stop time:`, `Result file:`, and exactly one `Row: <package> <row id>` line (see `python fleet_room.py brief-template`). Pass `--loose` to skip that format check.
+   State is stored under `~/fleet-rooms` (override with `FLEET_ROOM_HOME`). Free memory must be at least `2` GB by default (override with `FLEET_ROOM_MIN_FREE_GB`).
 
 ## Security & Scope
 

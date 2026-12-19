@@ -34,9 +34,10 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 IS_WINDOWS = os.name == "nt"
+IS_DARWIN = sys.platform == "darwin"
 _DEFAULT_HOME = str(Path.home() / "fleet-rooms")
 HOME = Path(os.environ.get("FLEET_ROOM_HOME") or _DEFAULT_HOME)
-MIN_FREE_GB = float(os.environ.get("FLEET_ROOM_MIN_FREE_GB", "12"))
+MIN_FREE_GB = float(os.environ.get("FLEET_ROOM_MIN_FREE_GB", "2"))
 MAX_CODEX_RUNNING = int(os.environ.get("FLEET_ROOM_MAX_CODEX", "3"))
 DEFAULT_STOP_MINUTES = 25
 PING_TIMEOUT_SEC = 180
@@ -135,9 +136,9 @@ TOOLS_MD = """## Tools you have
 You are a partner in a fleet room.
 
 - Fleet room (coordinate with the session and other partners):
-    fleet-room say <room|all> "<text>" --from <you>
-    fleet-room inbox --room <room> --as <you>
-    fleet-room status <room>
+    python fleet_room.py say <room|all> "<text>" --from <you>
+    python fleet_room.py inbox --room <room> --as <you>
+    python fleet_room.py status <room>
 
 Write your final answer to the Result file named in the brief.
 """
@@ -421,6 +422,30 @@ def kill_process(pid: int, expected_start_time: int | None = None) -> None:
                 pass
 
 
+def _free_memory_gb_darwin() -> float | None:
+    """Free physical memory on macOS from vm_stat: free + inactive + speculative pages."""
+    try:
+        res = subprocess.run(["vm_stat"], capture_output=True, text=True, timeout=10)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if res.returncode != 0 or not res.stdout:
+        return None
+    text = res.stdout
+    m = re.search(r"page size of (\d+) bytes", text)
+    page = int(m.group(1)) if m else 4096
+    counts = {}
+    for line in text.splitlines():
+        lm = re.match(r"^(Pages [^:]+):\s+(\d+)\.?\s*$", line)
+        if lm:
+            counts[lm.group(1)] = int(lm.group(2))
+    free_pages = (counts.get("Pages free", 0)
+                  + counts.get("Pages inactive", 0)
+                  + counts.get("Pages speculative", 0))
+    if free_pages <= 0:
+        return None
+    return free_pages * page / 1024 ** 3
+
+
 def free_memory_gb() -> float | None:
     """Read free physical memory. None means it could not be read."""
     if IS_WINDOWS:
@@ -435,6 +460,8 @@ def free_memory_gb() -> float | None:
         if not ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(st)):
             return None
         return st.ullAvailPhys / 1024 ** 3
+    if IS_DARWIN:
+        return _free_memory_gb_darwin()
     try:
         for line in Path("/proc/meminfo").read_text().splitlines():
             if line.startswith("MemAvailable:"):
@@ -513,7 +540,7 @@ def room_dir(room: str) -> Path:
     d = assert_contained(rooms_dir(), rooms_dir() / room)
     rj = d / "room.json"
     if not rj.exists() or _is_link_or_reparse(rj):
-        raise SystemExit(f"fleet-room: no such room: {room}  (fleet-room rooms)")
+        raise SystemExit(f"fleet-room: no such room: {room}  (python fleet_room.py rooms)")
     return d
 
 
@@ -523,7 +550,7 @@ def job_dir(room: str, job: str) -> Path:
     d = assert_contained(rd / "jobs", rd / "jobs" / job)
     mj = d / "meta.json"
     if not mj.exists() or _is_link_or_reparse(mj):
-        raise SystemExit(f"fleet-room: no such job {job} in room {room}  (fleet-room status {room})")
+        raise SystemExit(f"fleet-room: no such job {job} in room {room}  (python fleet_room.py status {room})")
     return d
 
 
@@ -743,7 +770,7 @@ def start_job(room: str, partner: str, brief_file: Path, *, cwd: Path | None, st
     problems = check_brief(brief_text, loose=loose)
     if problems:
         raise SystemExit("fleet-room: brief refused:\n  " + "\n  ".join(problems)
-                         + "\n  (fleet-room brief-template shows the shape; --loose skips this check)")
+                         + "\n  (python fleet_room.py brief-template shows the shape; --loose skips this check)")
     if not no_tools:
         brief_text = tools_text().rstrip() + "\n\n" + brief_text
     if partner == "grok" and GROK_CLOSING_LINE not in brief_text.lower():
@@ -756,9 +783,9 @@ def start_job(room: str, partner: str, brief_file: Path, *, cwd: Path | None, st
     with Lock(ensure_home() / "locks" / "dispatch.lock"):
         free = free_memory_gb()
         if free is None:
-            raise SystemExit("fleet-room: could not read free memory; refusing to start a partner on a guess")
-        if free < MIN_FREE_GB:
-            raise SystemExit(f"fleet-room: {free:.1f} GB free, need {MIN_FREE_GB:g} GB to start a partner")
+            print("fleet-room: warning: could not read free memory on this platform; proceeding", file=sys.stderr)
+        elif free < MIN_FREE_GB:
+            raise SystemExit(f"fleet-room: {free:.1f} GB free, need {MIN_FREE_GB:g} GB to start a partner (set FLEET_ROOM_MIN_FREE_GB to adjust)")
         if partner == "codex":
             live = [m for d, m in running_jobs("codex") if refresh_state(d, m).get("state") == "running"]
             if len(live) >= MAX_CODEX_RUNNING:
@@ -912,7 +939,7 @@ def run_job(raw_jdir: Path) -> int:
     write_json(jdir / "meta.json", meta)
     append_line(log, f"DONE {now_iso()} exit={rc}")
     size = (jdir / "stdout.txt").stat().st_size
-    post(f"job.{state}", meta["room"], f"{meta['partner']} finished exit={rc}, {size} bytes of answer (fleet-room read {meta['room']} {meta['job']})",
+    post(f"job.{state}", meta["room"], f"{meta['partner']} finished exit={rc}, {size} bytes of answer (python fleet_room.py read {meta['room']} {meta['job']})",
          sender="fleet-room", room=meta["room"], job=meta["job"], partner=meta["partner"])
     return 0 if rc == 0 else 1
 
@@ -1267,7 +1294,7 @@ def main(argv=None) -> None:
     s.add_argument("--name"); s.add_argument("--cwd"); s.add_argument("--by", **who); s.set_defaults(fn=cmd_open)
 
     def dispatch_args(s):
-        s.add_argument("--brief", required=True, help="brief file (fleet-room brief-template)")
+        s.add_argument("--brief", required=True, help="brief file (python fleet_room.py brief-template)")
         s.add_argument("--cwd", help="where the partner works; default the room's cwd")
         s.add_argument("--stop-minutes", type=int, default=DEFAULT_STOP_MINUTES)
         s.add_argument("--sandbox", default=DEFAULT_SANDBOX,

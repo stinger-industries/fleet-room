@@ -108,7 +108,7 @@ class FleetRoomTest(unittest.TestCase):
         out = run(["read", room, job], self.env).stdout
         self.assertIn("Row: fleet-room TEST-1", out)             # the brief reached the partner
         self.assertIn("## Tools you have", out)                   # with the tools block
-        self.assertIn("fleet-room say", out)                      # fleet-room commands are named
+        self.assertIn("python fleet_room.py say", out)             # runnable commands are named
         self.assertIn("Result file named in the brief", out)
         meta = self.status(room)[0]
         self.assertEqual(meta["state"], "done")
@@ -181,7 +181,7 @@ class FleetRoomTest(unittest.TestCase):
         a = run(["inbox", "--room", room, "--as", "antigravity-A"], self.env).stdout
         self.assertIn("[job.started]", a)
         self.assertIn("[job.done]", a)
-        self.assertIn(f"fleet-room read {room} {job}", a)
+        self.assertIn(f"python fleet_room.py read {room} {job}", a)
         self.assertIn("[say]", a)
         self.assertIn("codex, read the claude answer first", a)
 
@@ -269,6 +269,28 @@ class FleetRoomTest(unittest.TestCase):
         r = run(["send", room, "claude", "--brief", str(self.brief)], env)
         self.assertEqual(r.returncode, 1)
         self.assertIn("need 100000 GB to start a partner", r.stderr)
+
+    def test_darwin_vm_stat_parser_and_default_floor(self):
+        import importlib.util
+        from unittest import mock
+        spec = importlib.util.spec_from_file_location("fr_mod", str(FLEET))
+        mod = importlib.util.module_from_spec(spec)
+        with mock.patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("FLEET_ROOM_MIN_FREE_GB", None)
+            spec.loader.exec_module(mod)
+        self.assertEqual(mod.MIN_FREE_GB, 2.0)
+        sample = (
+            "Mach Virtual Memory Statistics: (page size of 16384 bytes)\n"
+            "Pages free:                               100000.\n"
+            "Pages active:                             200000.\n"
+            "Pages inactive:                           100000.\n"
+            "Pages speculative:                         62144.\n"
+        )
+        fake = mock.Mock(returncode=0, stdout=sample)
+        with mock.patch.object(mod.subprocess, "run", return_value=fake):
+            gb = mod._free_memory_gb_darwin()
+        expected = (100000 + 100000 + 62144) * 16384 / 1024 ** 3
+        self.assertAlmostEqual(gb, expected, places=4)
 
     def test_long_brief_is_handed_as_a_file_to_command_line_partners(self):
         room = self.open_room("long")
